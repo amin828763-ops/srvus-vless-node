@@ -4,6 +4,7 @@
     "dockerfile": "Dockerfile"
   },
   "remoteUser": "root",
+  "privileged": true,
   "features": {
     "ghcr.io/devcontainers/features/sshd:1": {
       "version": "latest",

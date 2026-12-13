@@ -38,6 +38,13 @@ v2rayNG --TLS:443--> srv.us (Hetzner) --SSH reverse tunnel--> Xray (VLESS+WS)
 - `.node-state/` -- local credentials and logs (gitignored).
 - `VLESS-LINK.txt` -- generated import link (gitignored).
 
+## Network tuning
+
+The container runs privileged so `bootstrap.sh` can raise kernel socket buffers
+(`rmem_max`/`wmem_max` to 16 MiB, TCP read/write autotuning to 16 MiB,
+`tcp_max_syn_backlog`/`somaxconn` to 8192, MTU probing, etc.) and keep Cubic.
+Tuning is best effort and reapplied by the supervisor.
+
 ## Caveats
 
 - One node per Codespace. The link changes if the Codespace is rebuilt or recreated.

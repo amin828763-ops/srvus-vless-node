@@ -9,6 +9,34 @@ chmod 700 "$STATE"
 
 log() { printf '[srvus-node] %s\n' "$*"; }
 
+# Kernel network tuning (best effort; skipped if the container cannot write).
+apply_sysctls() {
+  sysctl -w net.core.rmem_max=16777216 >/dev/null 2>&1 \
+    || mount -o remount,rw /proc/sys >/dev/null 2>&1 \
+    || true
+  local settings=(
+    "net.core.rmem_max=16777216"
+    "net.core.wmem_max=16777216"
+    "net.core.rmem_default=1048576"
+    "net.core.wmem_default=1048576"
+    "net.ipv4.tcp_rmem=4096 1048576 16777216"
+    "net.ipv4.tcp_wmem=4096 1048576 16777216"
+    "net.ipv4.tcp_max_syn_backlog=8192"
+    "net.core.somaxconn=8192"
+    "net.core.netdev_max_backlog=4096"
+    "net.ipv4.tcp_mtu_probing=1"
+    "net.ipv4.tcp_slow_start_after_idle=0"
+    "net.ipv4.tcp_tw_reuse=1"
+    "net.ipv4.ip_local_port_range=10240 65535"
+    "net.ipv4.tcp_congestion_control=cubic"
+    "net.core.default_qdisc=fq_codel"
+  )
+  for kv in "${settings[@]}"; do
+    sysctl -w "$kv" >/dev/null 2>&1 || true
+  done
+}
+apply_sysctls
+
 # SSH key: srv.us derives the stable public hostname from it.
 if [ ! -f "$HOME/.ssh/id_ed25519" ]; then
   mkdir -p "$HOME/.ssh"
