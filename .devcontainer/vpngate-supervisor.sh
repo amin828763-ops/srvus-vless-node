@@ -3,7 +3,7 @@
 # namespace, and switch volunteer servers when the current one dies.
 #
 # What this touches:
-#   * vpngate namespace / veth / microsocks / OpenVPN
+#   * vpngate namespace / veth / UDP-capable SOCKS server / OpenVPN
 #   * .node-state/vpngate/*
 # What it never touches:
 #   * host routing, the srv.us SSH reverse tunnel, sshd, or any other Codespace
@@ -33,6 +33,8 @@ OVPN="$STATE_DIR/current.ovpn"
 META="$STATE_DIR/current.json"
 BANFILE="$STATE_DIR/banned-ips"
 STATUS="$STATE_DIR/status.json"
+SOCKS_CFG="$STATE_DIR/netns-socks.json"
+SOCKS_LOG="$STATE_DIR/netns-socks.log"
 
 log() { printf '[vpngate %s] %s\n' "$(date +%H:%M:%S)" "$*"; }
 
@@ -46,6 +48,33 @@ except Exception:
 
 valid_json() {
   printf '%s' "$1" | python3 -c 'import json,sys; json.load(sys.stdin)' >/dev/null 2>&1
+}
+
+# Send one real DNS query over UDP inside the namespace. This proves the exit
+# path carries UDP, not just TCP. The query uses 1.1.1.1 directly (not the
+# resolver) so a cached local answer cannot mask a broken tunnel.
+dns_udp_ok() {
+  ip netns exec "$NS" timeout 8 python3 - <<'PY' >/dev/null 2>&1
+import random
+import socket
+import struct
+import sys
+
+tid = random.getrandbits(16)
+query = struct.pack("!HHHHHH", tid, 0x0100, 1, 0, 0, 0)
+for label in "example.com".split("."):
+    query += bytes([len(label)]) + label.encode()
+query += b"\x00" + struct.pack("!HH", 1, 1)
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.settimeout(5)
+try:
+    sock.sendto(query, ("1.1.1.1", 53))
+    reply, _ = sock.recvfrom(2048)
+except OSError:
+    sys.exit(1)
+sys.exit(0 if len(reply) > 12 and reply[:2] == query[:2] else 1)
+PY
 }
 
 kill_stray_openvpn() {
@@ -64,6 +93,47 @@ clean_tuns() {
   done
 }
 
+# The SOCKS server inside the namespace is Xray (not microsocks) because it
+# accepts UDP ASSOCIATE. That is what lets the residential node carry DNS over
+# UDP; microsocks only speaks TCP. UDP egress still only leaves through tun0.
+write_socks_cfg() {
+  cat > "$SOCKS_CFG.tmp" <<JSON
+{
+  "log": { "loglevel": "warning" },
+  "inbounds": [
+    {
+      "tag": "socks-in",
+      "listen": "$NS_IP",
+      "port": $SOCKS_PORT,
+      "protocol": "socks",
+      "settings": { "auth": "noauth", "udp": true }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "freedom-out",
+      "protocol": "freedom",
+      "settings": {},
+      "streamSettings": {
+        "sockopt": { "domainStrategy": "UseIPv4" }
+      }
+    }
+  ]
+}
+JSON
+  if cmp -s "$SOCKS_CFG.tmp" "$SOCKS_CFG" 2>/dev/null; then
+    rm -f "$SOCKS_CFG.tmp"
+    return 1
+  fi
+  install -m 0600 "$SOCKS_CFG.tmp" "$SOCKS_CFG"
+  rm -f "$SOCKS_CFG.tmp"
+  return 0
+}
+
+socks_alive() {
+  pgrep -f "xray run -c $SOCKS_CFG" >/dev/null 2>&1
+}
+
 ensure_stack() {
   if ! bash "$SCRIPT_DIR/vpngate-netns.sh" up; then
     log "could not set up the vpngate namespace"
@@ -78,15 +148,34 @@ ensure_stack() {
     clean_tuns
   fi
 
-  if ! pgrep -f "microsocks .*-i $NS_IP" >/dev/null 2>&1; then
-    log "starting microsocks on $NS_IP:$SOCKS_PORT"
-    ip netns exec "$NS" setsid nohup microsocks -i "$NS_IP" -p "$SOCKS_PORT" \
-      >>"$STATE_DIR/microsocks.log" 2>&1 </dev/null &
+  # Upgrade path: an old deployment may still hold the SOCKS port with a
+  # TCP-only microsocks. Replace it with the UDP-capable Xray listener.
+  if pgrep -f "microsocks .*-i $NS_IP" >/dev/null 2>&1; then
+    log "stopping legacy microsocks; the UDP-capable SOCKS replaces it"
+    pkill -f "microsocks .*-i $NS_IP" 2>/dev/null || true
     sleep 1
   fi
 
-  if ! pgrep -f "microsocks .*-i $NS_IP" >/dev/null 2>&1; then
-    log "microsocks is not running"
+  if write_socks_cfg && socks_alive; then
+    log "namespace SOCKS config changed; restarting it"
+    pkill -f "xray run -c $SOCKS_CFG" 2>/dev/null || true
+    sleep 1
+  fi
+
+  if ! socks_alive; then
+    log "starting UDP-capable SOCKS on $NS_IP:$SOCKS_PORT"
+    ip netns exec "$NS" setsid nohup xray run -c "$SOCKS_CFG" \
+      >>"$SOCKS_LOG" 2>&1 </dev/null 9>&- &
+    local _
+    for _ in $(seq 1 10); do
+      timeout 1 bash -c "exec 3<>/dev/tcp/$NS_IP/$SOCKS_PORT" 2>/dev/null \
+        && break
+      sleep 0.5
+    done
+  fi
+
+  if ! socks_alive; then
+    log "namespace SOCKS server is not running"
     return 1
   fi
   return 0
@@ -141,16 +230,19 @@ stop_vpn() {
 }
 
 write_status() {
-  local exit_json='null' refreshed_at
+  local exit_json='null' refreshed_at dns_ok=false
   exit_json="$(curl -fsS -m 15 --socks5-hostname "$NS_IP:$SOCKS_PORT" \
     https://ipinfo.io/json 2>/dev/null || true)"
   [ -n "$exit_json" ] || exit_json='null'
   valid_json "$exit_json" || exit_json='null'
+  if dns_udp_ok; then
+    dns_ok=true
+  fi
   refreshed_at="$(date +%s)"
 
   {
-    printf '{\n  "updated": %s,\n  "socks": "%s:%s",\n  "server": ' \
-      "$refreshed_at" "$NS_IP" "$SOCKS_PORT"
+    printf '{\n  "updated": %s,\n  "socks": "%s:%s",\n  "dns_udp": %s,\n  "server": ' \
+      "$refreshed_at" "$NS_IP" "$SOCKS_PORT" "$dns_ok"
     if [ -s "$META" ]; then tr -d '\n' < "$META"; else printf 'null'; fi
     printf ',\n  "exit": %s\n}\n' "$exit_json"
   } > "$STATUS.tmp" 2>/dev/null && mv -f "$STATUS.tmp" "$STATUS" 2>/dev/null || true
@@ -182,7 +274,7 @@ start_vpn() {
     --log "$STATE_DIR/openvpn.log" \
     --auth-nocache \
     --redirect-gateway def1 \
-    --ping 10 --ping-restart 45
+    --ping 10 --ping-restart 45 9>&-
 
   local waited
   for waited in $(seq 1 "$START_TIMEOUT"); do
@@ -268,7 +360,7 @@ else
 fi
 
 while :; do
-  sleep "$CHECK_EVERY"
+  sleep "$CHECK_EVERY" 9>&-
   tick=$((tick + 1))
 
   if ! ensure_stack; then
@@ -283,7 +375,7 @@ while :; do
   if [ "$failures" -ge "$FAIL_THRESHOLD" ]; then
     failures=0
     log "switching VPN Gate server"
-    select_and_start || sleep 15
+    select_and_start || sleep 15 9>&-
   fi
 
   if [ "$STATUS_EVERY_TICKS" -gt 0 ] \

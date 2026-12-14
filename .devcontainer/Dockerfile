@@ -8,7 +8,7 @@ RUN apt-get update \
         curl \
         iproute2 \
         iptables \
-        microsocks \
+        nginx \
         openssh-client \
         openvpn \
         procps \
