@@ -6,8 +6,13 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
+        iproute2 \
+        iptables \
+        microsocks \
         openssh-client \
+        openvpn \
         procps \
+        python3-minimal \
         unzip \
     && rm -rf /var/lib/apt/lists/* \
     && curl -fsSL -o /tmp/xray.zip \

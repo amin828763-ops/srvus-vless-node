@@ -54,9 +54,24 @@ fi
 UUID="$(cat "$STATE/uuid")"
 WSPATH="$(cat "$STATE/wspath")"
 
-# Xray server config: VLESS over WebSocket. TLS terminates at srv.us.
+# VPN Gate egress (second hop). The supervisor owns the vpngate namespace;
+# only Xray's outbound goes through it. The host namespace -- and therefore the
+# srv.us reverse tunnel below -- keeps its normal routes.
+mkdir -p "$STATE/vpngate"
+chmod 700 "$STATE/vpngate"
+if ! pgrep -f "$SCRIPT_DIR/vpngate-supervisor.sh" >/dev/null; then
+  log 'starting VPN Gate supervisor'
+  setsid nohup bash "$SCRIPT_DIR/vpngate-supervisor.sh" \
+    >>"$STATE/vpngate-supervisor.log" 2>&1 </dev/null &
+fi
+
+# Xray server config: VLESS over WebSocket, egress through the vpngate SOCKS.
+# TLS terminates at srv.us; Xray hands every destination (domain or IP) to
+# microsocks inside the namespace, where the VPN Gate tunnel is the only route.
 mkdir -p /usr/local/etc/xray
-cat > /usr/local/etc/xray/config.json <<JSON
+XRAY_CFG=/usr/local/etc/xray/config.json
+TMP_CFG="$(mktemp)"
+cat > "$TMP_CFG" <<JSON
 {
   "log": { "loglevel": "warning" },
   "inbounds": [
@@ -75,13 +90,31 @@ cat > /usr/local/etc/xray/config.json <<JSON
       }
     }
   ],
-  "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
+  "outbounds": [
+    {
+      "tag": "vpngate-out",
+      "protocol": "socks",
+      "settings": {
+        "servers": [{ "address": "10.200.0.2", "port": 1080 }]
+      }
+    }
+  ]
 }
 JSON
 
+if ! cmp -s "$TMP_CFG" "$XRAY_CFG"; then
+  install -m 0644 "$TMP_CFG" "$XRAY_CFG"
+  if pgrep -x xray >/dev/null; then
+    log 'xray config changed; restarting xray'
+    pkill -x xray 2>/dev/null || true
+    sleep 1
+  fi
+fi
+rm -f "$TMP_CFG"
+
 if ! pgrep -x xray >/dev/null; then
   log 'starting xray'
-  setsid nohup xray run -c /usr/local/etc/xray/config.json >>"$STATE/xray.log" 2>&1 </dev/null &
+  setsid nohup xray run -c "$XRAY_CFG" >>"$STATE/xray.log" 2>&1 </dev/null &
 fi
 
 # srv.us reverse tunnel: public HTTPS -> SSH tunnel -> local Xray WebSocket.
