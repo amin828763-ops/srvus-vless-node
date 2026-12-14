@@ -13,14 +13,16 @@ STATE="$WORKSPACE/.node-state"
 COUNT="$STATE/tunnel-unreachable.count"
 
 while :; do
-  bash "$SCRIPT_DIR/bootstrap.sh" >/dev/null 2>&1 || true
+  # 9>&- matters: without it every long-lived child of bootstrap inherits the
+  # supervisor lock and the lock would outlive a killed supervisor.
+  bash "$SCRIPT_DIR/bootstrap.sh" >/dev/null 2>&1 9>&- || true
 
   HOST="$(grep -Eo 'https://[a-z0-9]+\.srv\.us' "$STATE/srvus.log" 2>/dev/null \
     | tail -n1 | sed -e 's#^https://##' -e 's#/$##')"
   if [ -n "$HOST" ] && [ -s "$STATE/wspath-direct" ]; then
     WSPATH="$(cat "$STATE/wspath-direct")"
     CODE="$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -m 8 \
-      "https://$HOST$WSPATH" 2>/dev/null || echo 000)"
+      "https://$HOST$WSPATH" 2>/dev/null 9>&- || echo 000)"
     if [ "$CODE" = "400" ]; then
       printf '0\n' > "$COUNT"
     else
@@ -35,5 +37,5 @@ while :; do
     fi
   fi
 
-  sleep 30
+  sleep 30 9>&-
 done

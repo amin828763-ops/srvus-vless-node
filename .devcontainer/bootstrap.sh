@@ -111,7 +111,10 @@ WSPATH_RESIDENTIAL="$(cat "$STATE/wspath-residential")"
 # -----------------------------------------------------------------------------
 mkdir -p "$STATE/vpngate"
 chmod 700 "$STATE/vpngate"
-if ! pgrep -f "$SCRIPT_DIR/vpngate-supervisor.sh" >/dev/null; then
+# The lock, not a process-name match, is the source of truth: a supervisor that
+# is starting or shutting down still owns it, and a stale name match cannot
+# block a restart.
+if flock -n /tmp/vpngate-supervisor.lock true 2>/dev/null; then
   log 'starting VPN Gate supervisor'
   setsid nohup bash "$SCRIPT_DIR/vpngate-supervisor.sh" \
     >>"$STATE/vpngate-supervisor.log" 2>&1 </dev/null &
@@ -322,8 +325,9 @@ if ! pgrep -f "$STATE/srvus-tunnel.sh" >/dev/null; then
   setsid nohup "$STATE/srvus-tunnel.sh" >>"$STATE/srvus.log" 2>&1 </dev/null &
 fi
 
-# Keepalive supervisor (restarts services, refreshes the link file).
-if ! pgrep -f "$SCRIPT_DIR/supervisor.sh" >/dev/null; then
+# Keepalive supervisor (restarts services, refreshes the link file, probes the
+# public endpoint). Same lock-based check as the VPN Gate supervisor.
+if flock -n /tmp/srvus-supervisor.lock true 2>/dev/null; then
   setsid nohup bash "$SCRIPT_DIR/supervisor.sh" >>"$STATE/supervisor.log" 2>&1 </dev/null &
 fi
 
