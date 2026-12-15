@@ -157,7 +157,7 @@ class Netns:
         res = self.exec(["timeout", str(timeout), "bash", "-c", f"exec 3<>/dev/tcp/{self.ns_ip}/{port}"])
         return res.returncode == 0
 
-    def dns_udp_ok(self, timeout: float = 5.0, attempts: int = 3) -> bool:
+    def dns_udp_ok(self, timeout: float = 3.0, attempts: int = 3) -> bool:
         code = r'''
 import random, socket, struct, sys
 tid = random.getrandbits(16)
@@ -168,16 +168,19 @@ q += b"\x00" + struct.pack("!HH", 1, 1)
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.settimeout(float(sys.argv[1]))
 try:
-    s.sendto(q, ("1.1.1.1", 53))
+    s.sendto(q, (sys.argv[2], 53))
     r, _ = s.recvfrom(2048)
 except OSError:
     sys.exit(1)
 sys.exit(0 if len(r) > 12 and r[:2] == q[:2] else 1)
 '''
-        # UDP is lossy; a single dropped query should not tear down a healthy
-        # slot. Retry a couple of times before declaring the DNS path down.
-        for _ in range(max(1, attempts)):
-            res = self.exec(["python3", "-c", code, str(timeout)])
+        # UDP is lossy and a single resolver can rate-limit repeated probes.
+        # Rotate across the configured servers and retry before declaring the
+        # DNS path down.
+        servers = self.dns or ("1.1.1.1",)
+        for index in range(max(1, attempts)):
+            server = servers[index % len(servers)]
+            res = self.exec(["python3", "-c", code, str(timeout), server])
             if res.returncode == 0:
                 return True
         return False
