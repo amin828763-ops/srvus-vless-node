@@ -157,7 +157,7 @@ class Netns:
         res = self.exec(["timeout", str(timeout), "bash", "-c", f"exec 3<>/dev/tcp/{self.ns_ip}/{port}"])
         return res.returncode == 0
 
-    def dns_udp_ok(self, timeout: float = 5.0) -> bool:
+    def dns_udp_ok(self, timeout: float = 5.0, attempts: int = 3) -> bool:
         code = r'''
 import random, socket, struct, sys
 tid = random.getrandbits(16)
@@ -174,8 +174,13 @@ except OSError:
     sys.exit(1)
 sys.exit(0 if len(r) > 12 and r[:2] == q[:2] else 1)
 '''
-        res = self.exec(["python3", "-c", code, str(timeout)])
-        return res.returncode == 0
+        # UDP is lossy; a single dropped query should not tear down a healthy
+        # slot. Retry a couple of times before declaring the DNS path down.
+        for _ in range(max(1, attempts)):
+            res = self.exec(["python3", "-c", code, str(timeout)])
+            if res.returncode == 0:
+                return True
+        return False
 
     def tcp_ok(self, target: str, timeout: int = 6) -> bool:
         host, _, port = target.partition(":")
