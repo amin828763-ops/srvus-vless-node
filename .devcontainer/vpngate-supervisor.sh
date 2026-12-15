@@ -134,6 +134,10 @@ socks_alive() {
   pgrep -f "xray run -c $SOCKS_CFG" >/dev/null 2>&1
 }
 
+socks_port_open() {
+  timeout 1 bash -c "exec 3<>/dev/tcp/$NS_IP/$SOCKS_PORT" 2>/dev/null
+}
+
 ensure_stack() {
   if ! bash "$SCRIPT_DIR/vpngate-netns.sh" up; then
     log "could not set up the vpngate namespace"
@@ -160,6 +164,18 @@ ensure_stack() {
     log "namespace SOCKS config changed; restarting it"
     pkill -f "xray run -c $SOCKS_CFG" 2>/dev/null || true
     sleep 1
+  fi
+
+  # A SOCKS process left over from a previous namespace still matches pgrep but
+  # is unreachable from the current one. Restart it in the live namespace.
+  if socks_alive && ! socks_port_open; then
+    log "SOCKS process is not reachable on $NS_IP:$SOCKS_PORT; restarting it"
+    pkill -f "xray run -c $SOCKS_CFG" 2>/dev/null || true
+    local _
+    for _ in $(seq 1 10); do
+      socks_alive || break
+      sleep 0.5
+    done
   fi
 
   if ! socks_alive; then

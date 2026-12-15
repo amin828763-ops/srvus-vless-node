@@ -40,6 +40,10 @@ ensure_tun() {
 ensure_ns() {
   if ! ip netns exec "$NS" true 2>/dev/null; then
     ip link del "$HOST_VETH" 2>/dev/null || true
+    # /run persists across container restarts while the namespace itself does
+    # not, leaving a stale netns file that makes `ip netns add` fail.
+    ip netns del "$NS" 2>/dev/null || true
+    rm -f "/run/netns/$NS" 2>/dev/null || true
     ip netns add "$NS"
   fi
 }
