@@ -1,2 +1,15 @@
+# Local node state: keys, UUIDs, WebSocket paths, configs and logs.
 .node-state/
 VLESS-LINK.txt
+
+# Runtime artifacts
+*.log
+__pycache__/
+*.py[cod]
+
+# Local environment and editor noise
+.env
+.env.*
+.DS_Store
+.idea/
+.vscode/

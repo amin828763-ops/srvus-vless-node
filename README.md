@@ -1,145 +1,189 @@
-# srv.us dual-egress VLESS node on GitHub Codespaces
+# srv.us dual-egress VLESS node
 
-Creates two private VLESS proxy nodes on one GitHub Codespace and exposes both
-through the same free srv.us HTTPS tunnel. When the Codespace starts, both
-import links are written to `VLESS-LINK.txt` at the repository root.
+[![CI](https://github.com/amin828763-ops/srvus-vless-node/actions/workflows/ci.yml/badge.svg)](https://github.com/amin828763-ops/srvus-vless-node/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+Run **two independent VLESS egress nodes from one GitHub Codespace** and expose
+both through a single free [srv.us](https://srv.us) HTTPS tunnel. The import
+link you use selects the egress:
 
 | Node | WebSocket path | Xray outbound | Exit IP |
 | --- | --- | --- | --- |
-| `#Codespace-Direct` | `/xr-direct-...` | `freedom` | Codespace datacenter (Azure) |
-| `#Codespace-Residential` | `/xr-residential-...` | `socks 10.200.0.2:1080` | VPN Gate volunteer relay |
+| `#Codespace-Direct` | `/xr-direct-…` | `freedom` | Codespace datacenter (Azure) |
+| `#Codespace-Residential` | `/xr-residential-…` | `socks 10.200.0.2:1080` | VPN Gate volunteer relay |
 
-Both nodes are active at the same time and share the same public hostname; the
-path in the VLESS link selects the egress.
+Both links share one hostname and one TLS endpoint. nginx demultiplexes the
+WebSocket paths; Xray routes each inbound to its own outbound.
 
-## Usage
+## Features
 
-1. Create a Codespace from this repo (region: **WestUs2** or another US region for a US exit).
-2. Wait about a minute for the devcontainer build and first start. The VPN Gate
-   node needs another few seconds while a relay is selected and connected.
-3. Open `VLESS-LINK.txt` (or run `cat VLESS-LINK.txt`) and import **both** links
-   into v2rayNG / v2rayN / Nekoray.
-4. Use `Codespace-Direct` for low-latency traffic and `Codespace-Residential`
-   for the residential exit.
-5. Run `bash .devcontainer/verify.sh` to prove both exits.
+- **One tunnel, two nodes** — no second subdomain, certificate or public port.
+- **Direct node** — a plain `freedom` outbound; traffic leaves through the
+  Codespace's datacenter network with minimal overhead.
+- **Residential node** — OpenVPN inside an isolated network namespace; the exit
+  is a VPN Gate volunteer IP. Traffic fails closed when the tunnel is down.
+- **UDP DNS** — the namespace SOCKS server is Xray (not microsocks), so
+  DNS-over-UDP works end to end.
+- **Self-healing** — supervisors restart Xray, nginx and the tunnel, probe the
+  public endpoint every 30 s, and rotate unhealthy VPN Gate servers.
+- **Stable credentials** — UUIDs, paths and the srv.us key persist in
+  `.node-state/`, so links survive normal stop/start cycles.
+- **Proof, not vibes** — `verify.sh` starts two real Xray clients and checks
+  both exit IPs plus a live DNS-over-UDP query.
+
+## Quick start
+
+1. Create a Codespace from this repository. Prefer a **US region** (for example
+   `WestUs2`) if you want a US direct exit.
+2. Wait for the devcontainer build and first start (about 1–2 minutes). The
+   residential node needs a few extra seconds while a VPN Gate relay connects.
+3. Read both import links:
+
+   ```bash
+   cat VLESS-LINK.txt
+   ```
+
+4. Import both `vless://` links into v2rayNG, v2rayN, Nekoray or another
+   VLESS-capable client.
+5. Verify the deployment from inside the Codespace:
+
+   ```bash
+   bash .devcontainer/verify.sh   # or: make verify
+   ```
+
+Expected output includes a PASS for the direct exit, the residential exit and
+the residential DNS-over-UDP query.
 
 ## Architecture
 
-```
-v2rayNG --TLS:443--> srv.us (Hetzner) --SSH reverse tunnel--> nginx:80
-                                                                |
-                                          +---------------------+---------------------+
-                                          | path /xr-direct-...                       | path /xr-residential-...
-                                          v                                           v
-                                   Xray :10000                                 Xray :10001
-                                   inbound direct                              inbound residential
-                                          |                                           |
-                                   outbound freedom                    outbound socks 10.200.0.2:1080
-                                                                                    |
-                                                                        vpngate netns -> Xray SOCKS (TCP+UDP)
-                                                                                    |
-                                                                          OpenVPN tun0 (VPN Gate)
-                                                                                    |
-                                                                   volunteer residential IP -> internet
+```text
+client --TLS:443--> srv.us --SSH reverse tunnel--> nginx:80
+                                                      |
+                          +---------------------------+---------------------------+
+                          | /xr-direct-...                                        | /xr-residential-...
+                          v                                                       v
+                    Xray 127.0.0.1:10000                                   Xray 127.0.0.1:10001
+                    inbound vless-direct-in                                 inbound vless-residential-in
+                          |                                                       |
+                    outbound direct                                         outbound residential
+                    (freedom)                                               (socks 10.200.0.2:1080)
+                                                                                  |
+                                                                        vpngate netns -- Xray SOCKS (TCP+UDP)
+                                                                                  |
+                                                                          OpenVPN tun0 -- VPN Gate relay
 ```
 
-- The Codespace has no inbound port, so it opens an outbound SSH reverse tunnel
-  to `srv.us`. srv.us terminates TLS with a valid certificate and forwards
+- The Codespace has no inbound ports, so it keeps an outbound SSH reverse
+  tunnel to srv.us. srv.us terminates TLS with a valid certificate and forwards
   requests down the tunnel to nginx on `127.0.0.1:80`.
-- nginx demultiplexes the two exact WebSocket paths to two local Xray inbounds.
-  Xray routing maps each inbound tag to its own outbound, so the client's link
-  path decides the egress.
-- The public hostname is derived from the Codespace's dedicated SSH key, so it
-  is stable across tunnel reconnects while the Codespace exists. The key lives
-  in `.node-state/` and is never committed.
-- VLESS carries no inner encryption (TLS is terminated by srv.us), so CPU
-  overhead is minimal.
-- The direct outbound is a plain `freedom` outbound: TCP and UDP leave through
-  the Codespace's datacenter network with no VPN in the path.
-- The residential outbound points at a SOCKS server inside an isolated
-  `vpngate` network namespace, where OpenVPN is connected to a volunteer
-  VPN Gate relay. The exit IP is the volunteer's residential IP, not the
-  Codespace's datacenter IP.
+- nginx matches the two exact WebSocket paths and proxies them to two local
+  Xray inbounds. Xray routing maps `vless-direct-in` to the `freedom` outbound
+  and `vless-residential-in` to the namespace SOCKS outbound.
+- Only residential traffic enters the `vpngate` namespace. SSH, nginx, Xray's
+  listener and the direct outbound stay in the host namespace, so a VPN Gate
+  failure cannot break the control plane.
+- The public hostname is derived from a dedicated SSH key. The key, UUIDs and
+  paths live in `.node-state/` (gitignored) and are reused on every bootstrap.
+- VLESS adds no inner encryption; TLS is terminated by srv.us. Do not treat
+  this as end-to-end encryption against the relay.
 
-## Egress through VPN Gate
+More detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-Only residential traffic enters the `vpngate` namespace. The Codespace's own
-traffic -- the srv.us SSH reverse tunnel, sshd, nginx, the direct outbound --
-stays in the host namespace with its normal routes, so the control plane cannot
-be broken by a VPN failure.
+## Configuration
 
-- `vpngate-select.py` fetches `https://www.vpngate.net/api/iphone/`, prefers
-  Japan/US servers, ranks by the API-reported ping (then speed/score), and writes
-  the selected OpenVPN profile to `.node-state/vpngate/current.ovpn`.
-- `vpngate-netns.sh` creates/repairs the namespace, the veth pair
-  (`10.200.0.1` host / `10.200.0.2` namespace) and the namespace resolver.
-- `vpngate-supervisor.sh` starts a UDP-capable Xray SOCKS server inside the
-  namespace and OpenVPN with `--redirect-gateway def1`. Every 20 s it checks the
-  tunnel device and its `0.0.0.0/1` route, the SOCKS port and TCP egress; after
-  two failed checks it bans the current server and switches to the next one.
-  The ban list is a short rolling window (8 entries). The status file also
-  records whether a real UDP DNS query succeeded (`dns_udp`).
-- The namespace has no default route until OpenVPN installs one, and there is no
-  direct fallback outbound for residential traffic. If no tunnel is healthy,
-  requests fail closed instead of leaking around the VPN.
-- The SOCKS listener is Xray rather than microsocks because Xray supports
-  `UDP ASSOCIATE`; that carries DNS-over-UDP through the residential node while
-  still leaving only through `tun0`.
+All settings are optional environment variables read by the scripts.
 
-Status:
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `XRAY_DIRECT_PORT` | `10000` | Local WS inbound for the direct node |
+| `XRAY_RESIDENTIAL_PORT` | `10001` | Local WS inbound for the residential node |
+| `SRVUS_PUBLIC_PORT` | `80` | Local port forwarded by the srv.us tunnel |
+| `SRVUS_SSH_KEY` | `.node-state/id_ed25519_srvus` | Dedicated srv.us key |
+| `VPNGATE_NS` | `vpngate` | Namespace name |
+| `VPNGATE_NS_IP` | `10.200.0.2` | Namespace address and SOCKS host |
+| `VPNGATE_SOCKS_PORT` | `1080` | Namespace SOCKS port |
+| `VPNGATE_COUNTRIES` | `JP,US` | Preferred VPN Gate countries |
+| `VPNGATE_CHECK_EVERY` | `20` | Health-check interval in seconds |
+| `VPNGATE_FAIL_THRESHOLD` | `2` | Failed checks before rotating servers |
+| `VPNGATE_MAX_BANNED` | `8` | Rolling ban-list size |
+| `VPNGATE_START_TIMEOUT` | `60` | Seconds to wait for a new tunnel |
+| `VPNGATE_HEALTH_TARGETS` | `1.1.1.1:443 8.8.8.8:443` | TCP targets for health checks |
+| `SRVUS_HOST` | auto-detected | Override the hostname used by `verify.sh` |
+
+Advanced namespace knobs (`VPNGATE_HOST_IP`, `VPNGATE_PREFIX`, `VPNGATE_DNS1`,
+`VPNGATE_DNS2`, veth names) are documented in the scripts.
+
+## Operations
 
 ```bash
-cat .node-state/vpngate/status.json     # selected server, exit IP, dns_udp
-tail -f .node-state/vpngate-supervisor.log
-tail -f .node-state/xray.log
-ip netns exec vpngate curl -s https://ipinfo.io/json
+make status   # selected VPN Gate server, exit IP, dns_udp
+make logs     # recent supervisor logs
+make links    # print the generated import links
+make verify   # end-to-end check
 ```
 
-VPN Gate is a volunteer relay pool: expect slow servers, busy servers and
-occasional churn; the supervisor rotates on failure.
+Bootstrap is idempotent. The devcontainer runs it via `postStartCommand`, and
+`supervisor.sh` re-runs it every 30 seconds, so services recover after a crash.
+A normal Codespace stop/start keeps credentials and links; only losing
+`.node-state/` (or recreating the Codespace) rotates them.
+
+Runbook, restart behavior and troubleshooting: [docs/OPERATIONS.md](docs/OPERATIONS.md).
 
 ## Verification
 
-```bash
-bash .devcontainer/verify.sh
+`verify.sh` starts two temporary Xray clients and checks:
+
+1. the direct exit IP matches the Codespace's own datacenter IP;
+2. the residential exit IP matches the selected VPN Gate server and is not the
+   datacenter IP;
+3. a real DNS query sent over UDP through the residential node returns a valid
+   answer;
+4. latency probes against `generate_204` are printed for both nodes.
+
+The script exits non-zero if any check fails.
+
+## Security and acceptable use
+
+- srv.us is a free third-party relay that terminates TLS. It can observe
+  connection metadata and forwards plaintext VLESS payloads.
+- VPN Gate volunteers terminate the residential leg. Because VLESS adds no
+  inner encryption, the volunteer can observe traffic that is not otherwise
+  encrypted (for example, plain HTTP).
+- Use the direct node when the relay trust model is not acceptable; use the
+  residential node only for traffic you are comfortable exposing to a
+  volunteer relay.
+- Running a VPN exit on Codespaces is outside GitHub's intended development
+  use, and VPN Gate prohibits abusive traffic. You are responsible for
+  complying with both.
+- Never commit `.node-state/`, `VLESS-LINK.txt`, UUIDs or private keys. The
+  scripts gitignore these paths and create the link file with mode `600`.
+
+Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
+
+## Repository layout
+
+```text
+.devcontainer/
+  Dockerfile              Xray, nginx and OpenVPN image
+  devcontainer.json       privileged container and postStartCommand
+  bootstrap.sh            idempotent bring-up and link generation
+  supervisor.sh           service keepalive and public-endpoint probe
+  verify.sh               end-to-end exit and DNS verification
+  vpngate-netns.sh        namespace, veth and NAT setup
+  vpngate-supervisor.sh   VPN Gate selection, health checks and rotation
+  vpngate-select.py       VPN Gate API fetch and ranking
+docs/
+  ARCHITECTURE.md         design and data flow
+  OPERATIONS.md           lifecycle, runbook and troubleshooting
+.github/                  CI, Dependabot, issue and PR templates
+Makefile                  lint, verify, status and log helpers
 ```
 
-The script starts two temporary local Xray clients (one per link), then checks:
+## Contributing
 
-1. the direct node's `ipinfo.io` exit IP matches the Codespace's own datacenter
-   IP, and prints its connect/TTFB timings;
-2. the residential node's exit IP matches the selected VPN Gate server IP and
-   is not the datacenter IP;
-3. a real DNS query sent over UDP through the residential node gets a valid
-   answer, proving `dns_udp` end to end.
+See [CONTRIBUTING.md](CONTRIBUTING.md). Run `make lint` before opening a pull
+request, and run `make verify` in a live Codespace for behavior changes.
 
-## Files
+## License
 
-- `.devcontainer/Dockerfile` -- installs Xray, OpenVPN, nginx and the tunnel dependencies.
-- `.devcontainer/bootstrap.sh` -- generates credentials, dual config, nginx routes, both links; starts services.
-- `.devcontainer/supervisor.sh` -- keeps Xray, nginx and the srv.us tunnel alive.
-- `.devcontainer/verify.sh` -- validates the direct and residential exits end to end.
-- `.devcontainer/vpngate-select.py` -- fetches and ranks VPN Gate OpenVPN profiles.
-- `.devcontainer/vpngate-netns.sh` -- creates the isolated egress namespace.
-- `.devcontainer/vpngate-supervisor.sh` -- starts/health-checks/rotates the VPN Gate tunnel and its UDP-capable SOCKS.
-- `.node-state/` -- local credentials, key, configs and logs (gitignored).
-- `VLESS-LINK.txt` -- generated import links, one direct and one residential (gitignored).
-
-## Network tuning
-
-The container runs privileged so `bootstrap.sh` can raise kernel socket buffers
-(`rmem_max`/`wmem_max` to 16 MiB, TCP read/write autotuning to 16 MiB,
-`tcp_max_syn_backlog`/`somaxconn` to 8192, MTU probing, etc.) and keep Cubic.
-Tuning is best effort and reapplied by the supervisor.
-
-## Caveats
-
-- One node pair per Codespace. The links change if the Codespace is rebuilt or recreated.
-- The nodes are offline while the Codespace is stopped; Codespaces stop after their idle timeout.
-- srv.us is a free third-party relay that terminates TLS; it can see connection
-  metadata. VPN Gate volunteers terminate the residential outbound leg and can
-  see traffic metadata (and, because VLESS adds no inner encryption, the traffic
-  itself). Do not use the residential node for anything where that trust model
-  is unacceptable.
-- Using Codespaces as a VPN exit is outside GitHub's intended development use,
-  and VPN Gate's terms prohibit abusive traffic. Understand both before use.
+[MIT](LICENSE)

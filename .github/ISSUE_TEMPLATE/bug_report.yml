@@ -1,0 +1,68 @@
+name: Bug report
+description: Report a problem with a node, the tunnel, or the scripts.
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not paste private keys, UUIDs, live `vless://` links, or unredacted
+        `.node-state/` contents. Redact hostnames and exit IPs if needed.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the problem and include the exact error text.
+      placeholder: After a Codespace restart, the residential node times out...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected component
+      multiple: true
+      options:
+        - Direct node
+        - Residential node
+        - srv.us tunnel
+        - nginx routing
+        - VPN Gate supervisor
+        - Verification script
+        - Documentation
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      value: |
+        - Commit:
+        - Codespace region:
+        - `xray version`:
+        - Public URL or hostname (redact if needed):
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: Output of `make logs`, `make status`, and `make verify`. Redact secrets.
+      render: shell
+    validations:
+      required: false
