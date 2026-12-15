@@ -220,12 +220,30 @@ def _live_dns_check(slots: list[SlotConfig], live: bool) -> Check:
     checked = []
     failed = []
     for slot in slots:
+        # A slot may be between cycles or restarting when the harness starts.
+        # Allow a short settle window, then retry the UDP query once or twice
+        # so a single lost datagram is not reported as a DNS regression.
+        deadline = time.time() + 25
+        while time.time() < deadline:
+            status = read_json(slot.status_json, {}) or {}
+            if status.get("state") == "HEALTHY":
+                break
+            time.sleep(0.5)
         status = read_json(slot.status_json, {}) or {}
         if status.get("state") != "HEALTHY":
             failed.append(f"{slot.country}: not HEALTHY")
             continue
         ns = slot_netns(slot)
-        if ns.exists() and ns.dns_udp_ok():
+        if not ns.exists():
+            failed.append(f"{slot.country}: namespace missing")
+            continue
+        ok = False
+        for _ in range(3):
+            if ns.dns_udp_ok():
+                ok = True
+                break
+            time.sleep(0.5)
+        if ok:
             checked.append(slot.country)
         else:
             failed.append(f"{slot.country}: UDP DNS failed")

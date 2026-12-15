@@ -339,7 +339,26 @@ class SlotEngine:
                 continue
         return sorted(results, key=lambda r: r.score, reverse=True)
 
+    def _merge_results(self, results: list[ProbeResult]) -> list[ProbeResult]:
+        """Preserve earlier measured relays across a newer probe cycle.
+
+        A failed API snapshot must not erase the last known-good cached relay.
+        New measurements win for the same fingerprint, then the cache is
+        bounded to the best-scoring entries.
+        """
+        merged: dict[str, ProbeResult] = {}
+        for item in self._cached_results():
+            fingerprint = item.candidate.get("fingerprint", "")
+            if fingerprint:
+                merged[fingerprint] = item
+        for item in results:
+            fingerprint = item.candidate.get("fingerprint", "")
+            if fingerprint:
+                merged[fingerprint] = item
+        return sorted(merged.values(), key=lambda r: r.score, reverse=True)[:50]
+
     def _save_results(self, results: list[ProbeResult]) -> None:
+        results = self._merge_results(results)
         write_json(self.slot.probe_json, {
             "country": self.slot.country,
             "updated": int(time.time()),

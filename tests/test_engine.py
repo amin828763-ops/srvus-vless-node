@@ -46,6 +46,18 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(cached[0].handshake_ok)
         self.assertEqual(cached[0].candidate["config_text"], "client\n")
 
+    def test_probe_cache_keeps_prior_good_relay(self):
+        good = _candidate()
+        self.engine._save_results([probe(good, score=120.0)])
+        failed = _candidate(ip="198.51.100.22", port=443)
+        self.engine._save_results([probe(failed, handshake=False)])
+        cached = self.engine._cached_results()
+        self.assertEqual(len(cached), 2)
+        fingerprints = {item.candidate["fingerprint"] for item in cached}
+        self.assertIn(good.fingerprint, fingerprints)
+        self.assertIn(failed.fingerprint, fingerprints)
+        self.assertEqual(cached[0].candidate["fingerprint"], good.fingerprint)
+
     def test_candidate_from_result_preserves_profile(self):
         candidate = _candidate()
         result = probe(candidate)
@@ -61,11 +73,11 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(status["recovery_seconds"], 60.0)
 
 
-def _candidate():
+def _candidate(ip="198.51.100.10", port=443):
     from vpnslots.api import RelayCandidate
     return RelayCandidate(
-        "vpn1", "198.51.100.10", "US", "United States", 20, 100, 1, 1,
-        "op", "b64", "client\n", protocol="tcp", remote_port=443,
+        "vpn1", ip, "US", "United States", 20, 100, 1, 1,
+        "op", "b64", "client\n", protocol="tcp", remote_port=port,
     )
 
 

@@ -160,34 +160,48 @@ def check_slot(slot: SlotConfig, *, offset: int = 0) -> dict:
                 result["socks_exit"] = curl.stdout.strip()
             else:
                 result["error"] = (curl.stderr or "socks request failed").strip()[:160]
-            info = subprocess.run(
-                ["curl", "-sS", "--socks5-hostname", f"127.0.0.1:{socks_port}",
-                 "-m", "25", "https://ipinfo.io/json"],
-                capture_output=True, text=True, env=env, timeout=30,
-            )
-            if info.returncode == 0:
-                try:
-                    payload = json.loads(info.stdout)
-                    result["socks_exit"] = payload.get("ip", result["socks_exit"])
-                    result["exit_country"] = str(payload.get("country", "")).upper()
-                except ValueError:
-                    pass
-            speed = subprocess.run(
-                ["curl", "-sS", "--socks5-hostname", f"127.0.0.1:{socks_port}",
-                 "-m", "30", "-o", "/dev/null",
-                 "-w", "%{time_starttransfer} %{time_total} %{size_download}",
-                 "https://speed.cloudflare.com/__down?bytes=2000000"],
-                capture_output=True, text=True, env=env, timeout=35,
-            )
-            if speed.returncode == 0:
-                parts = speed.stdout.split()
-                if len(parts) == 3:
-                    ttfb, total, size = parts
-                    result["e2e_ttfb_ms"] = int(float(ttfb) * 1000)
-                    result["e2e_bytes"] = int(float(size))
-                    if float(total) > 0:
-                        result["e2e_mbps"] = round(result["e2e_bytes"] * 8 / float(total) / 1_000_000, 2)
-            result["dns_udp"] = _dns_query(dns_port)
+            # srv.us and public geo/echo endpoints are occasionally slow or
+            # reset; retry a couple of times before recording a failed check.
+            for attempt in range(3):
+                info = subprocess.run(
+                    ["curl", "-sS", "--socks5-hostname", f"127.0.0.1:{socks_port}",
+                     "-m", "25", "https://ipinfo.io/json"],
+                    capture_output=True, text=True, env=env, timeout=30,
+                )
+                if info.returncode == 0:
+                    try:
+                        payload = json.loads(info.stdout)
+                        result["socks_exit"] = payload.get("ip", result["socks_exit"])
+                        result["exit_country"] = str(payload.get("country", "")).upper()
+                    except ValueError:
+                        pass
+                if result["exit_country"]:
+                    break
+                time.sleep(1)
+            for attempt in range(2):
+                speed = subprocess.run(
+                    ["curl", "-sS", "--socks5-hostname", f"127.0.0.1:{socks_port}",
+                     "-m", "30", "-o", "/dev/null",
+                     "-w", "%{time_starttransfer} %{time_total} %{size_download}",
+                     "https://speed.cloudflare.com/__down?bytes=2000000"],
+                    capture_output=True, text=True, env=env, timeout=35,
+                )
+                if speed.returncode == 0:
+                    parts = speed.stdout.split()
+                    if len(parts) == 3:
+                        ttfb, total, size = parts
+                        result["e2e_ttfb_ms"] = int(float(ttfb) * 1000)
+                        result["e2e_bytes"] = int(float(size))
+                        if float(total) > 0:
+                            result["e2e_mbps"] = round(result["e2e_bytes"] * 8 / float(total) / 1_000_000, 2)
+                if result["e2e_bytes"] >= 500_000:
+                    break
+                time.sleep(1)
+            for attempt in range(3):
+                if _dns_query(dns_port):
+                    result["dns_udp"] = True
+                    break
+                time.sleep(0.5)
         finally:
             try:
                 os.killpg(os.getpgid(proc.pid), 15)
