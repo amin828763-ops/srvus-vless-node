@@ -13,18 +13,30 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  XRAY_VERSION: v26.11.9
+
 jobs:
   lint:
     name: Lint scripts and templates
     runs-on: ubuntu-latest
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install ShellCheck
         run: |
           sudo apt-get update
           sudo apt-get install -y shellcheck
+
+      - name: Install Xray
+        run: |
+          curl -fsSL -o /tmp/xray.zip \
+            "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/Xray-linux-64.zip"
+          sudo mkdir -p /usr/local/share/xray
+          sudo unzip -q /tmp/xray.zip -d /usr/local/share/xray
+          sudo install -m 0755 /usr/local/share/xray/xray /usr/local/bin/xray
+          xray version
 
       - name: Run linters
         run: make lint
@@ -38,7 +50,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Build image
         run: docker build -t srvus-vless-node:ci .devcontainer
