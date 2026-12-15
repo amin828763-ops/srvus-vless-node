@@ -13,3 +13,6 @@ __pycache__/
 .DS_Store
 .idea/
 .vscode/
+
+# Multi-slot runtime artifacts
+SLOT-LINKS.txt

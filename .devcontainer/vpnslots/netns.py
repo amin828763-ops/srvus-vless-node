@@ -1,0 +1,218 @@
+"""Isolated namespace lifecycle for one country slot.
+
+Each slot owns a /30 veth pair and a separate NAT rule. The production
+``vpngate`` namespace is never referenced; tests use a distinct prefix and
+subnet so they cannot collide with a live node.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from .config import SlotConfig
+
+
+def run(argv: list[str], *, check: bool = False, timeout: int = 20,
+        input_text: str | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        argv,
+        text=True,
+        capture_output=True,
+        check=check,
+        timeout=timeout,
+        input=input_text,
+    )
+
+
+def _root_ok() -> bool:
+    return os.geteuid() == 0
+
+
+def _ensure_tun() -> None:
+    if os.path.exists("/dev/net/tun"):
+        return
+    os.makedirs("/dev/net", exist_ok=True)
+    subprocess.run(["mknod", "/dev/net/tun", "c", "10", "200"], check=False)
+    try:
+        os.chmod("/dev/net/tun", 0o600)
+    except OSError:
+        pass
+
+
+@dataclass
+class Netns:
+    name: str
+    host_veth: str
+    ns_veth: str
+    host_ip: str
+    ns_ip: str
+    subnet: str
+    dns: tuple[str, str] = ("1.1.1.1", "8.8.8.8")
+
+    def exists(self) -> bool:
+        return run(["ip", "netns", "exec", self.name, "true"]).returncode == 0
+
+    def up(self) -> None:
+        if not _root_ok():
+            raise PermissionError("network namespace setup requires root")
+        _ensure_tun()
+        if not self.exists():
+            run(["ip", "link", "del", self.host_veth])
+            run(["ip", "netns", "del", self.name])
+            stale = Path("/run/netns") / self.name
+            if stale.exists():
+                stale.unlink()
+            res = run(["ip", "netns", "add", self.name])
+            if res.returncode != 0:
+                raise RuntimeError(f"cannot create netns {self.name}: {res.stderr.strip()}")
+        if (run(["ip", "link", "show", self.host_veth]).returncode != 0
+                or run(["ip", "netns", "exec", self.name, "ip", "link", "show", self.ns_veth]).returncode != 0):
+            run(["ip", "link", "del", self.host_veth])
+            res = run(["ip", "link", "add", self.host_veth, "type", "veth", "peer", "name", self.ns_veth])
+            if res.returncode != 0:
+                raise RuntimeError(f"cannot create veth for {self.name}: {res.stderr.strip()}")
+            res = run(["ip", "link", "set", self.ns_veth, "netns", self.name])
+            if res.returncode != 0:
+                raise RuntimeError(f"cannot move veth into {self.name}: {res.stderr.strip()}")
+
+        run(["ip", "addr", "flush", "dev", self.host_veth])
+        run(["ip", "addr", "replace", f"{self.host_ip}/30", "dev", self.host_veth], check=True)
+        run(["ip", "link", "set", self.host_veth, "up"], check=True)
+        run(["ip", "netns", "exec", self.name, "ip", "addr", "flush", "dev", self.ns_veth])
+        run(["ip", "netns", "exec", self.name, "ip", "addr", "replace", f"{self.ns_ip}/30", "dev", self.ns_veth], check=True)
+        run(["ip", "netns", "exec", self.name, "ip", "link", "set", self.ns_veth, "up"], check=True)
+        run(["ip", "netns", "exec", self.name, "ip", "link", "set", "lo", "up"], check=True)
+
+        resolver = Path("/etc/netns") / self.name / "resolv.conf"
+        resolver.parent.mkdir(parents=True, exist_ok=True)
+        resolver.write_text(
+            f"nameserver {self.dns[0]}\nnameserver {self.dns[1]}\n",
+            encoding="utf-8",
+        )
+        self.ensure_nat()
+
+    def ensure_nat(self) -> None:
+        egress = default_egress()
+        if not egress:
+            raise RuntimeError("host has no IPv4 default route")
+        run(["sysctl", "-w", "net.ipv4.ip_forward=1"])
+        for chain, spec in (
+            ("FORWARD", ["-s", self.subnet, "-j", "ACCEPT"]),
+            ("FORWARD", ["-d", self.subnet, "-j", "ACCEPT"]),
+        ):
+            if run(["iptables", "-C", chain, *spec]).returncode != 0:
+                run(["iptables", "-A", chain, *spec])
+        nat = ["-t", "nat", "-C", "POSTROUTING", "-s", self.subnet, "-o", egress, "-j", "MASQUERADE"]
+        if run(["iptables", *nat]).returncode != 0:
+            run(["iptables", "-t", "nat", "-A", "POSTROUTING", "-s", self.subnet, "-o", egress, "-j", "MASQUERADE"])
+
+    def down(self) -> None:
+        if not _root_ok():
+            return
+        egress = default_egress()
+        if egress:
+            run(["iptables", "-t", "nat", "-D", "POSTROUTING", "-s", self.subnet, "-o", egress, "-j", "MASQUERADE"])
+        run(["iptables", "-D", "FORWARD", "-s", self.subnet, "-j", "ACCEPT"])
+        run(["iptables", "-D", "FORWARD", "-d", self.subnet, "-j", "ACCEPT"])
+        run(["ip", "netns", "del", self.name])
+        run(["ip", "link", "del", self.host_veth])
+        resolver_dir = Path("/etc/netns") / self.name
+        try:
+            (resolver_dir / "resolv.conf").unlink()
+            resolver_dir.rmdir()
+        except OSError:
+            pass
+
+    def exec(self, argv: list[str], *, timeout: int = 20) -> subprocess.CompletedProcess:
+        return run(["ip", "netns", "exec", self.name, *argv], timeout=timeout)
+
+    def flush_default(self) -> None:
+        # OpenVPN may install either a plain default route or the split
+        # 0.0.0.0/1 + 128.0.0.0/1 pair. Remove both forms; keep the relay /32
+        # route and the veth link so the next handshake can start.
+        for spec in ("default", "0.0.0.0/1", "128.0.0.0/1"):
+            run(["ip", "netns", "exec", self.name, "ip", "route", "del", spec])
+
+    def relay_route(self, relay_ip: str) -> None:
+        run([
+            "ip", "netns", "exec", self.name, "ip", "route", "replace",
+            f"{relay_ip}/32", "via", self.host_ip, "dev", self.ns_veth,
+        ], check=True)
+
+    def has_default(self) -> bool:
+        res = self.exec(["ip", "route", "show"])
+        if res.returncode != 0:
+            return False
+        for line in res.stdout.splitlines():
+            parts = line.split()
+            if parts and parts[0] in {"default", "0.0.0.0/1", "128.0.0.0/1"}:
+                return True
+        return False
+
+    def socks_open(self, port: int, timeout: float = 1.0) -> bool:
+        res = self.exec(["timeout", str(timeout), "bash", "-c", f"exec 3<>/dev/tcp/{self.ns_ip}/{port}"])
+        return res.returncode == 0
+
+    def dns_udp_ok(self, timeout: float = 5.0) -> bool:
+        code = r'''
+import random, socket, struct, sys
+tid = random.getrandbits(16)
+q = struct.pack("!HHHHHH", tid, 0x0100, 1, 0, 0, 0)
+for label in "example.com".split("."):
+    q += bytes([len(label)]) + label.encode()
+q += b"\x00" + struct.pack("!HH", 1, 1)
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(float(sys.argv[1]))
+try:
+    s.sendto(q, ("1.1.1.1", 53))
+    r, _ = s.recvfrom(2048)
+except OSError:
+    sys.exit(1)
+sys.exit(0 if len(r) > 12 and r[:2] == q[:2] else 1)
+'''
+        res = self.exec(["python3", "-c", code, str(timeout)])
+        return res.returncode == 0
+
+    def tcp_ok(self, target: str, timeout: int = 6) -> bool:
+        host, _, port = target.partition(":")
+        port = port or "443"
+        res = self.exec(["timeout", str(timeout), "bash", "-c", f"exec 3<>/dev/tcp/{host}/{port}"])
+        return res.returncode == 0
+
+
+def default_egress() -> str:
+    res = run(["ip", "-4", "route", "show", "default"])
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        for i, part in enumerate(parts):
+            if part == "dev" and i + 1 < len(parts):
+                return parts[i + 1]
+    return ""
+
+
+def slot_netns(slot: SlotConfig) -> Netns:
+    return Netns(slot.netns, slot.host_veth, slot.ns_veth, slot.host_ip, slot.ns_ip, slot.subnet)
+
+
+def probe_netns(slot: SlotConfig) -> Netns:
+    return Netns(
+        slot.probe_ns,
+        slot.probe_host_veth,
+        slot.probe_ns_veth,
+        slot.probe_host_ip,
+        slot.probe_ns_ip,
+        slot.probe_subnet,
+    )
+
+
+def wait_for(predicate, timeout: float, interval: float = 0.25) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return False

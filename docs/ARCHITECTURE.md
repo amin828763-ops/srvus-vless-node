@@ -128,3 +128,63 @@ client --TLS--> srv.us (sees metadata, forwards plaintext VLESS)
 - The direct node avoids the volunteer leg but still relies on srv.us for the
   public connection.
 - Both relays are third parties. Use the nodes accordingly.
+
+## Multi-country slot engine (opt-in)
+
+The multi-slot engine is a separate, opt-in data plane. It does not replace the
+legacy two-node topology until `VPN_SLOT_APPLY=1` is used.
+
+### Isolation model
+
+```text
+host namespace
+  xray (slots.json)                one loopback VLESS inbound per country
+    |  socks outbound
+    +--> netns-us  10.210.0.2:10800  Xray SOCKS (TCP + UDP) -> OpenVPN tun0
+    +--> netns-jp  10.210.1.2:10801  Xray SOCKS (TCP + UDP) -> OpenVPN tun0
+    +--> netns-ca  10.210.2.2:10802  Xray SOCKS (TCP + UDP) -> OpenVPN tun0
+
+  one srv.us tunnel + one SSH key + one hostname per slot
+  per-slot state: /var/lib/vpn-slots/<country>/
+```
+
+- Each slot owns a distinct /30 veth subnet, namespace name, Xray SOCKS port,
+  OpenVPN PID, and lock. A fault in one slot cannot stop an adjacent slot.
+- The namespace resolver is `/etc/netns/<ns>/resolv.conf`; it never inherits
+  the Codespace resolver. The SOCKS listener has UDP ASSOCIATE enabled so a
+  client DNS query stays inside the tunnel.
+- On any local failure the engine removes the default route, stops the SOCKS
+  listener and OpenVPN, writes `FAIL_CLOSED`, and returns an error. There is no
+  host-route fallback.
+- State files are mode `600`, state directories mode `700`, and the generated
+  Xray config is mode `600`. Public links are written to `SLOT-LINKS.txt`
+  (gitignored, mode `600`).
+
+### Slot state machine
+
+```text
+STOPPED -> PROBING -> STARTING -> HEALTHY
+                    \-> BANNED -> FAIL_CLOSED
+HEALTHY -> DEGRADED -> (cached failover | PROBING)
+```
+
+- `PROBING` runs TCP, handshake and throughput stages.
+- `STARTING` launches OpenVPN and waits for the process, default route, SOCKS
+  listener, UDP DNS and TCP health checks.
+- `HEALTHY` keeps the champion; a challenger must beat the champion by 20% for
+  five minutes before promotion.
+- `BANNED` records a relay fault with a TTL; local `netns`, `route`, `socks`,
+  `dns` and `config` faults are never written to `banned.json`.
+- `FAIL_CLOSED` is explicit and is the only outcome when no relay passes.
+
+### Throughput and DNS path
+
+The prober's stage 3 performs a 2 MB `curl` transfer from inside a throwaway
+probe namespace after a real handshake. It records `time_starttransfer`
+(TTFB), total time, bytes and Mbps. The probe namespace uses a separate
+`10.250.x.0/30` subnet and is destroyed after the probe.
+
+The host Xray outbound is a SOCKS outbound to the slot namespace. VLESS UDP
+payloads (including DNS/53) traverse that SOCKS association to the slot's Xray
+SOCKS listener, then the OpenVPN `tun0`. No host resolver or host default route
+is involved.

@@ -29,6 +29,9 @@ jobs:
       - name: Run linters
         run: make lint
 
+      - name: Run tests
+        run: make test
+
   build:
     name: Build the devcontainer image
     runs-on: ubuntu-latest

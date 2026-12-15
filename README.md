@@ -31,6 +31,37 @@ WebSocket paths; Xray routes each inbound to its own outbound.
 - **Proof, not vibes** — `verify.sh` starts two real Xray clients and checks
   both exit IPs plus a live DNS-over-UDP query.
 
+## Multi-country slots (opt-in)
+
+The legacy two-node setup remains the default. The new engine adds three
+independent country slots (US, JP, CA, or KR fallback) with:
+
+- one namespace, veth pair, route table, SOCKS listener and OpenVPN process per
+  slot (`netns-us`, `netns-jp`, `netns-ca`);
+- per-slot state under `/var/lib/vpn-slots/<country>/`, including
+  `current.json`, `banned.json`, `openvpn.log` and `slot.lock`;
+- a measured prober ladder: concurrent TCP 443/1194, a real OpenVPN handshake
+  capped at 10 s, a timed 2 MB transfer with TTFB, and champion/challenger
+  promotion;
+- strict fail-closed behavior: losing the namespace, OpenVPN or SOCKS listener
+  stops the slot instead of falling back to the Codespace IP;
+- independent srv.us keys, hostnames, VLESS UUIDs and WebSocket paths per slot.
+
+```bash
+make slots-render                 # render + validate Xray config only
+sudo -E make slots-probe          # run the measured ladder (needs root/netns)
+sudo -E make slots-run            # run the slot state machines
+make slots-status                 # read per-slot state
+sudo -E make slots-verify         # Appendix D checks in an isolated sandbox
+VPN_SLOT_APPLY=1 bash .devcontainer/bootstrap-multi.sh
+```
+
+`slots-apply` is opt-in because it starts a second Xray ingress config and one
+srv.us tunnel per slot. It does not touch `.node-state/`, the legacy `vpngate`
+namespace, or the legacy `xray` process. See
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
+[docs/OPERATIONS.md](docs/OPERATIONS.md) before applying.
+
 ## Quick start
 
 1. Create a Codespace from this repository. Prefer a **US region** (for example

@@ -120,3 +120,42 @@ the live services. It exits `0` only when both exits and the UDP DNS query pass.
 - `verify.sh` and the supervisors use `--noproxy '*'` deliberately: the host
   environment may define proxy variables that would otherwise hide the real
   egress behavior.
+
+## srv.us limits and policy
+
+- The public `srv.us` service is a third-party relay, not part of this
+  repository. Its published maximum number of simultaneous reverse tunnels,
+  idle timeout, bandwidth policy, and acceptable-use terms must be confirmed
+  by the operator before a multi-slot rollout.
+- Observed in this project: three simultaneous `ssh -R` tunnels from one
+  Codespace can coexist. That is an observation, not a contractual limit.
+- The safe rollout gate is three slots (US, JP, CA) with one key and one
+  hostname per slot. Do not increase to four or more without a written answer
+  from srv.us about limits and policy.
+- A slot must never be advertised as a country unless its residential egress
+  actually exits in that country. If a country is unavailable, mark the slot
+  `FAIL_CLOSED`; do not silently substitute another country.
+- Keys, UUIDs, WebSocket paths, and generated links stay in mode-600 state
+  files. They must not appear in status output, logs intended for reports, or
+  Git.
+
+## Multi-slot runbook
+
+| Task | Command |
+| --- | --- |
+| Render/validate only | `make slots-render` |
+| Measured probe | `sudo -E make slots-probe` |
+| Start state machines | `sudo -E make slots-run` |
+| Status | `make slots-status` |
+| Appendix D sandbox checks | `sudo -E make slots-verify` |
+| Start ingress + tunnels | `VPN_SLOT_APPLY=1 bash .devcontainer/bootstrap-multi.sh` |
+| Stop multi-slot processes | `sudo -E make slots-stop` |
+
+State lives in `/var/lib/vpn-slots/<country>/`. `current.json` identifies the
+active relay, `probe.json` holds the last measured ladder, `status.json` is the
+state machine truth, and `banned.json` is a deduplicated TTL ban list. The
+generated Xray config is `/var/lib/vpn-slots/xray.json` (mode `600`); it is not
+installed into the live Xray path until `slots-apply`.
+
+The legacy commands (`make status`, `make verify`, `make logs`) still operate
+on `.node-state/` and are unaffected by the multi-slot engine.

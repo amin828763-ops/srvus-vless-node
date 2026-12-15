@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """Pick a VPN Gate relay and write its OpenVPN profile.
 
+The default mode preserves the legacy metadata-only contract used by
+vpngate-supervisor.sh. The ``--active`` mode runs the measured prober ladder
+from the vpnslots package: TCP reachability, a capped real OpenVPN handshake,
+and a timed 2 MB transfer. Only a relay that passes all stages is promoted.
+
 Data source: https://www.vpngate.net/api/iphone/ (CSV, last column is the
 base64-encoded OpenVPN client profile).
-
-Ranking, lowest wins:
-  1. country in --country (default: JP,US)
-  2. API-reported ping in milliseconds
-  3. API-reported speed (bps, higher is better)
-  4. API-reported score (higher is better)
 
 Note: the VPN Gate profiles do not contain a default route or DNS settings, so
 vpngate-supervisor.sh starts OpenVPN with --redirect-gateway def1 and the
@@ -22,6 +21,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.request
 
 API_URL = "https://www.vpngate.net/api/iphone/"
@@ -90,7 +90,14 @@ def main():
     ap.add_argument("--exclude-file", help="file with one banned IP per line")
     ap.add_argument("--out", required=True, help="where to write the .ovpn profile")
     ap.add_argument("--timeout", type=int, default=40, help="API timeout in seconds")
+    ap.add_argument("--active", action="store_true",
+                    help="use the measured TCP/handshake/throughput ladder")
+    ap.add_argument("--top-n", type=int, default=6,
+                    help="handshake candidates in --active mode")
     args = ap.parse_args()
+
+    if args.active:
+        return active_select(args)
 
     banned = set()
     if args.exclude_file:
@@ -165,6 +172,88 @@ def main():
         "proto": proto.group(1) if proto else "unknown",
         "remote_port": int(remote.group(2)) if remote else 0,
         "dns": dns,
+    }
+    print(json.dumps(meta))
+    return 0
+
+
+def active_select(args):
+    """Measured selection for one country; writes the winning profile."""
+    from vpnslots.api import fetch_candidates, rank_candidates
+    from vpnslots.config import COUNTRY_INDEX, make_slot
+    from vpnslots.prober import probe_candidates
+    from vpnslots.state import write_json
+
+    countries = [c.strip().upper() for c in args.country.split(",") if c.strip()]
+    if len(countries) != 1:
+        print("vpngate-select: --active requires exactly one country", file=sys.stderr)
+        return 2
+    country = countries[0]
+    banned = set()
+    if args.exclude_file:
+        try:
+            with open(args.exclude_file, encoding="utf-8") as fh:
+                banned = {line.strip() for line in fh if line.strip()}
+        except FileNotFoundError:
+            pass
+    slot = make_slot(country, COUNTRY_INDEX[country])
+    slot.ensure()
+    try:
+        candidates = rank_candidates(
+            fetch_candidates(country, timeout=args.timeout),
+            banned=banned,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"vpngate-select: API request failed: {exc}", file=sys.stderr)
+        return 1
+    if not candidates:
+        print(f"vpngate-select: no {country} candidates", file=sys.stderr)
+        return 1
+    results = probe_candidates(
+        slot, candidates,
+        top_n=args.top_n,
+        log=lambda message: print(message, file=sys.stderr),
+    )
+    winner = next((r for r in results if r.handshake_ok), None)
+    if winner is None:
+        print("vpngate-select: no candidate passed the measured ladder", file=sys.stderr)
+        return 1
+    candidate = next(c for c in candidates
+                     if c.fingerprint == winner.candidate["fingerprint"])
+    tmp = args.out + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(candidate.config_text)
+        if not candidate.config_text.endswith("\n"):
+            fh.write("\n")
+    os.replace(tmp, args.out)
+    os.chmod(args.out, 0o600)
+    for result in results:
+        result.candidate["config_text"] = next(
+            (c.config_text for c in candidates
+             if c.fingerprint == result.candidate.get("fingerprint")), ""
+        )
+    write_json(slot.probe_json, {
+        "country": country,
+        "updated": int(time.time()),
+        "results": [r.as_dict() for r in results],
+    })
+    meta = {
+        "hostname": candidate.hostname,
+        "ip": candidate.ip,
+        "country": candidate.country,
+        "country_long": candidate.country_long,
+        "operator": candidate.operator,
+        "ping_ms": candidate.api_ping,
+        "speed_bps": candidate.api_speed,
+        "score": candidate.score,
+        "sessions": candidate.sessions,
+        "proto": candidate.protocol,
+        "remote_port": candidate.remote_port,
+        "dns": candidate.dns,
+        "handshake_s": winner.handshake_s,
+        "throughput_mbps": winner.throughput_mbps,
+        "ttfb_ms": winner.ttfb_ms,
+        "active": True,
     }
     print(json.dumps(meta))
     return 0
