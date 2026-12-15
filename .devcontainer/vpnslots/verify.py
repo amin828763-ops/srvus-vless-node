@@ -226,12 +226,12 @@ def _live_dns_check(slots: list[SlotConfig], live: bool) -> Check:
         deadline = time.time() + 25
         while time.time() < deadline:
             status = read_json(slot.status_json, {}) or {}
-            if status.get("state") == "HEALTHY":
+            if status.get("state") in ("HEALTHY", "DEGRADED"):
                 break
             time.sleep(0.5)
         status = read_json(slot.status_json, {}) or {}
-        if status.get("state") != "HEALTHY":
-            failed.append(f"{slot.country}: not HEALTHY")
+        if status.get("state") not in ("HEALTHY", "DEGRADED"):
+            failed.append(f"{slot.country}: not running ({status.get('state', 'unknown')})")
             continue
         ns = slot_netns(slot)
         if not ns.exists():

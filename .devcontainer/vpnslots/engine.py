@@ -256,10 +256,14 @@ class SlotEngine:
             return False, "no tunnel default route"
         if not self.socks_alive():
             return False, "socks listener missing"
-        if not self.ns.dns_udp_ok():
-            return False, "udp dns failed"
         for target in HEALTH_TARGETS:
             if self.ns.tcp_ok(target):
+                # Some VPN Gate relays filter or rate-limit UDP DNS while the
+                # tunnel itself is healthy. Treat that as a degraded signal,
+                # not a hard failure: tearing the tunnel down would interrupt
+                # TCP traffic and cannot improve the relay-side policy.
+                if not self.ns.dns_udp_ok(timeout=1.5):
+                    return True, "udp dns degraded"
                 return True, "ok"
         return False, "tunnel tcp health failed"
 
@@ -302,11 +306,15 @@ class SlotEngine:
             return False
         self._write_current(candidate, result)
         self.champion_since = time.time()
-        self.set_state("HEALTHY", reason=reason or "health checks passed",
+        state = "HEALTHY" if why == "ok" else "DEGRADED"
+        detail = why if why == "ok" else (reason + "; " + why if reason else why)
+        if state == "DEGRADED" and not self.failed_at:
+            self.failed_at = time.time()
+        self.set_state(state, reason=detail,
                        relay=candidate.endpoint, fingerprint=candidate.fingerprint,
                        score=result.score)
-        self.log(f"[{self.slot.country}] HEALTHY {candidate.endpoint} "
-                 f"{result.throughput_mbps} Mbps ttfb={result.ttfb_ms}ms")
+        self.log(f"[{self.slot.country}] {state} {candidate.endpoint} "
+                 f"{result.throughput_mbps} Mbps ttfb={result.ttfb_ms}ms ({detail})")
         return True
 
     def fail_closed(self, reason: str) -> None:
@@ -455,16 +463,20 @@ class SlotEngine:
                 ok, reason = self.health()
                 self.last_health = reason
                 if ok:
-                    self.set_state("HEALTHY", reason=reason)
-                    self._maybe_challenger()
-                    return "HEALTHY"
+                    state = "HEALTHY" if reason == "ok" else "DEGRADED"
+                    if state == "DEGRADED":
+                        self.failed_at = self.failed_at or time.time()
+                    self.set_state(state, reason=reason)
+                    if state == "HEALTHY":
+                        self._maybe_challenger()
+                    return state
                 self.failed_at = self.failed_at or time.time()
                 self.set_state("DEGRADED", reason=reason)
                 self.stop_openvpn()
             if self._try_results(self._cached_results(), reason="cached failover"):
-                return "HEALTHY"
+                return str(self._status().get("state") or "HEALTHY")
             if self._probe_and_promote("no healthy relay"):
-                return "HEALTHY"
+                return str(self._status().get("state") or "HEALTHY")
             return "FAIL_CLOSED"
 
     def _maybe_challenger(self) -> None:

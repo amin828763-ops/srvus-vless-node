@@ -51,7 +51,10 @@ class Netns:
     host_ip: str
     ns_ip: str
     subnet: str
-    dns: tuple[str, str] = ("1.1.1.1", "8.8.8.8")
+    # VPN Gate pushes 10.211.254.254 as the in-tunnel resolver; some relays
+    # filter direct queries to public resolvers even while the tunnel is up.
+    # Prefer the pushed resolver, then fall back to public DNS.
+    dns: tuple[str, ...] = ("10.211.254.254", "1.1.1.1", "8.8.8.8")
 
     def exists(self) -> bool:
         return run(["ip", "netns", "exec", self.name, "true"]).returncode == 0
@@ -157,7 +160,7 @@ class Netns:
         res = self.exec(["timeout", str(timeout), "bash", "-c", f"exec 3<>/dev/tcp/{self.ns_ip}/{port}"])
         return res.returncode == 0
 
-    def dns_udp_ok(self, timeout: float = 3.0, attempts: int = 3) -> bool:
+    def dns_udp_ok(self, timeout: float = 2.0, attempts: int = 3) -> bool:
         code = r'''
 import random, socket, struct, sys
 tid = random.getrandbits(16)
